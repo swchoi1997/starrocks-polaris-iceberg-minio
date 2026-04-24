@@ -1,0 +1,191 @@
+version: '3.8'
+
+services:
+
+  # ===========================================
+  # MinIO (CN 모드 S3 호환 스토리지)
+  # ===========================================
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: StarRocksDemo1!_minio
+    entrypoint: sh
+    command: '-c "mkdir -p /data/starrocks-bucket /data/sample-data && minio server /data --console-address :9001"'
+    networks:
+      - starrocks-network
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ===========================================
+  # 2. Apache Polaris (New Catalog)
+  # ===========================================
+  polaris:
+    image: apache/polaris:latest
+    container_name: polaris
+    ports:
+      - "8181:8181"
+    networks:
+      - starrocks-network
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      POLARIS_BOOTSTRAP_CREDENTIALS: default,admin,password
+      polaris.realm-context.realms: default
+      polaris.features.DROP_WITH_PURGE_ENABLED: "true"
+      POLARIS_PERSISTENCE_TYPE: in-memory
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: "StarRocksDemo1!_minio"
+      AWS_REGION: us-east-1
+    healthcheck:
+      # smallrye-health 설치 확인됨 → /q/health 사용
+      test: ["CMD", "curl", "-f", "<http://localhost:8181/healthcheck>"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # ===========================================
+  # StarRocks Frontend - CN 모드 (Shared-Data)
+  # ===========================================
+  starrocks-fe:
+    image: starrocks/fe-ubuntu:3.5-latest
+    hostname: starrocks-fe
+    container_name: starrocks-fe
+    user: root
+    command:
+      - /bin/bash
+      - -c
+      - |
+        echo "# Shared-Data Mode Configuration" >> /opt/starrocks/fe/conf/fe.conf
+        echo "run_mode = shared_data" >> /opt/starrocks/fe/conf/fe.conf
+        echo "cloud_native_storage_type = S3" >> /opt/starrocks/fe/conf/fe.conf
+        echo "aws_s3_endpoint = minio:9000" >> /opt/starrocks/fe/conf/fe.conf
+        echo "aws_s3_path = starrocks-bucket/docker/db" >> /opt/starrocks/fe/conf/fe.conf
+        echo "aws_s3_access_key = admin" >> /opt/starrocks/fe/conf/fe.conf
+        echo "aws_s3_secret_key = StarRocksDemo1!_minio" >> /opt/starrocks/fe/conf/fe.conf
+        echo "aws_s3_use_instance_profile = false" >> /opt/starrocks/fe/conf/fe.conf
+        echo "aws_s3_use_aws_sdk_default_behavior = false" >> /opt/starrocks/fe/conf/fe.conf
+        echo "aws_s3_use_path_style = true" >> /opt/starrocks/fe/conf/fe.conf
+        echo "enable_load_volume_from_conf = true" >> /opt/starrocks/fe/conf/fe.conf
+        /opt/starrocks/fe/bin/start_fe.sh --host_type FQDN
+    ports:
+      - "8030:8030"
+      - "9020:9020"
+      - "9030:9030"
+    volumes:
+      - fe_meta_cn:/opt/starrocks/fe/meta
+      - fe_log_cn:/opt/starrocks/fe/log
+    networks:
+      - starrocks-network
+    depends_on:
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: 'mysql -u root -p"oracle" -h starrocks-fe -P 9030 -e "show frontends\G" 2>/dev/null |grep "Alive: true" || mysql -u root -h starrocks-fe -P 9030 -e "show frontends\G" |grep "Alive: true"'
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+
+  # ===========================================
+  # StarRocks Compute Node (CN 모드 전용)
+  # ===========================================
+  starrocks-cn:
+    image: starrocks/cn-ubuntu:3.5-latest
+    hostname: starrocks-cn
+    container_name: starrocks-cn
+    user: root
+    depends_on:
+      starrocks-fe:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "8040:8040"
+      - "9050:9050"
+      - "9060:9060"
+    volumes:
+      - cn_log:/opt/starrocks/cn/log
+    networks:
+      - starrocks-network
+    environment:
+      - HOST_TYPE=FQDN
+    command:
+      - /bin/bash
+      - -c
+      - |
+        ulimit -u 65535
+        ulimit -n 65535
+        # 백그라운드에서 CN 등록 (CN 프로세스가 먼저 시작된 후 등록되도록)
+        (
+          sleep 20
+          # 비밀번호 설정 전/후 모두 대응
+          sr_sql() {
+            mysql --connect-timeout 2 -h starrocks-fe -P 9030 -u root -p'oracle' -e "$$1" 2>/dev/null \
+            || mysql --connect-timeout 2 -h starrocks-fe -P 9030 -u root -e "$$1" 2>/dev/null
+          }
+          CN_STATUS=$$(sr_sql "SHOW COMPUTE NODES\G")
+          if echo "$$CN_STATUS" | grep -q "starrocks-cn"; then
+            if echo "$$CN_STATUS" | grep -q "Alive: true"; then
+              echo "Compute node starrocks-cn is already registered and alive. Skipping."
+            else
+              echo "Compute node starrocks-cn is registered but not alive. Re-registering..."
+              sr_sql "ALTER SYSTEM DROP COMPUTE NODE 'starrocks-cn:9050';"
+              sleep 3
+              sr_sql "ALTER SYSTEM ADD COMPUTE NODE 'starrocks-cn:9050';"
+            fi
+          else
+            echo "Registering compute node starrocks-cn:9050..."
+            sr_sql "ALTER SYSTEM ADD COMPUTE NODE 'starrocks-cn:9050';"
+          fi
+        ) &
+        /opt/starrocks/cn/bin/start_cn.sh
+    restart: unless-stopped
+    healthcheck:
+      test: 'mysql -u root -p"oracle" -h starrocks-fe -P 9030 -e "SHOW COMPUTE NODES\G" 2>/dev/null |grep "Alive: true" || mysql -u root -h starrocks-fe -P 9030 -e "SHOW COMPUTE NODES\G" |grep "Alive: true"'
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ===========================================
+  # StarRocks Init (CN 모드 - 비밀번호 설정)
+  # ===========================================
+  starrocks-init-cn:
+    image: mysql:8.0
+    container_name: starrocks-init-cn
+    depends_on:
+      starrocks-cn:
+        condition: service_healthy
+    networks:
+      - starrocks-network
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        echo "Setting StarRocks root password..."
+        mysql -h starrocks-fe -P 9030 -u root -e "SET PASSWORD = PASSWORD('oracle');" && \
+        echo "StarRocks password set successfully."
+    restart: "no"
+
+networks:
+  starrocks-network:
+    driver: bridge
+
+volumes:
+  mysql_data:
+  fe_meta_cn:
+  fe_log_cn:
+  cn_log:
+  minio_data:

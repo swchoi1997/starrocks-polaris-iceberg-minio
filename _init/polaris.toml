@@ -1,0 +1,18 @@
+[polaris]
+url="http://localhost:8181"
+# docker-compose의 'POLARIS_BOOTSTRAP_CREDENTIALS' 환경변수와 일치
+admin_client_id="admin"
+admin_client_secret="password"
+
+catalogs=["iceberg_polaris_prod_catalog", "iceberg_polaris_dev_catalog"]
+
+principal_name= "lake_user_demo1"
+
+[polaris.api]
+catalogs="/api/management/v1/catalogs"
+principals="/api/management/v1/principals"
+principals-roles="/api/management/v1/principal-roles"
+catalog_url="/api/catalog"
+auth="/api/catalog/v1/oauth/tokens"
+
+
